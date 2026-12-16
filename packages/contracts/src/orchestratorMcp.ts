@@ -686,6 +686,28 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadWaitResult = typeof OrchestratorMcpThreadWaitResult.Type;
 
+/**
+ * `_meta` key. On a `t3_thread_wait` call that also carries a `progressToken`, its value
+ * (`"messages"` or `"activity"`, as in `t3_thread_read`) asks for the thread's text as it streams.
+ * Each progress notification for that call carries `{ chunks }` under the same key.
+ */
+export const ORCHESTRATOR_MCP_TEXT_STREAM_META_KEY = "t3code/textStream";
+
+export const OrchestratorMcpThreadTextView = Schema.Literals(["messages", "activity"]);
+export type OrchestratorMcpThreadTextView = typeof OrchestratorMcpThreadTextView.Type;
+
+export const OrchestratorMcpThreadTextChunk = Schema.Struct({
+  itemId: TurnItemId,
+  runId: Schema.NullOr(RunId),
+  type: Schema.Literals(["assistant_message", "reasoning", "proposed_plan"]),
+  /** Where `text` starts in the item's text as `t3_thread_read` shows it. Text held past it is replaced. */
+  offset: NonNegativeInt,
+  text: Schema.String,
+  /** The item stopped streaming. */
+  done: Schema.optional(Schema.Literal(true)),
+});
+export type OrchestratorMcpThreadTextChunk = typeof OrchestratorMcpThreadTextChunk.Type;
+
 export const OrchestratorMcpThreadInterruptInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,

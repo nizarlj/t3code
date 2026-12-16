@@ -59,6 +59,7 @@ import {
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpProgress from "./McpProgress.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -1585,10 +1586,26 @@ export const layerPreviewToolkit = Layer.mergeAll(
   layerPreviewSnapshotRegistration,
 );
 
+export const layerProgress = Layer.effect(
+  McpProgress.McpProgress,
+  Effect.map(McpServer.McpServer, (server) =>
+    McpProgress.McpProgress.of({
+      // Untraced: one per streamed batch, inside the call's own span.
+      notify: Effect.fnUntraced(function* (notification) {
+        yield* server.notifications["notifications/progress"](notification);
+      }),
+    }),
+  ),
+).pipe(Layer.provide(McpServer.McpServer.layer));
+
 export const layerOrchestratorToolkit = servedToolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
-).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
+).pipe(
+  Layer.provide(OrchestratorMcpService.layer),
+  Layer.provide(ThreadMetadataMcpService.layer),
+  Layer.provide(layerProgress),
+);
 
 export const layerThreadToolkit = servedToolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);

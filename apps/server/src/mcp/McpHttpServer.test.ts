@@ -13,6 +13,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NetService from "@t3tools/shared/Net";
@@ -64,11 +65,13 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpProgress from "./McpProgress.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
+import { requestedThreadTextStream } from "./threadTextStream.ts";
 import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
 import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -303,6 +306,7 @@ const layerRecordingTools = (calls: Array<unknown>) => {
       t3_thread_launch: record,
     }),
   ).pipe(
+    Layer.provide(McpHttpServer.layerProgress),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(layerLiveThreadShell),
     Layer.provide(makeLayerMcpSupport("t3-mcp-http-server-test-")),
@@ -968,6 +972,144 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
         result: { protocolVersion: string };
       };
       expect(initialized.result.protocolVersion).toBe("2025-06-18");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("streams requested thread text as progress on the call's own response", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const registryContext = yield* Layer.build(layerSessionRegistry);
+      const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
+      const issued = yield* registry.issue({
+        threadId: ThreadId.make("thread-provider"),
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        capabilities: new Set(["orchestration"]),
+      });
+      const chunk = {
+        itemId: TurnItemId.make("turn-item:text-probe"),
+        runId: null,
+        type: "assistant_message",
+        offset: 0,
+        text: "Hello",
+      } as const;
+      const TextToolkit = Toolkit.make(
+        Tool.make("text_probe", {
+          description: "Streams one chunk when asked.",
+          success: Schema.Struct({ streamed: Schema.Boolean }),
+          dependencies: [McpProgress.McpProgress],
+        }),
+      );
+      const layerServer = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          TextToolkit,
+          McpToolAccess.toLayer(TextToolkit, {
+            text_probe: McpToolAccess.reads(() =>
+              Effect.gen(function* () {
+                const text = yield* requestedThreadTextStream;
+                if (text !== undefined) yield* text.emit([chunk]);
+                return { streamed: text !== undefined };
+              }),
+            ),
+          }),
+        ).pipe(Layer.provide(McpHttpServer.layerProgress)),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeedContext(registryContext)),
+      );
+      yield* HttpRouter.serve(layerServer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = (yield* HttpClient.HttpClient).pipe(
+        HttpClient.mapRequest(
+          HttpClientRequest.bearerToken(issued.config.authorizationHeader.slice("Bearer ".length)),
+        ),
+      );
+      const post = (body: object, headers: Record<string, string>) =>
+        httpClient
+          .post("/mcp", {
+            headers: { accept: "application/json, text/event-stream", ...headers },
+            body: HttpBody.text(JSON.stringify({ jsonrpc: "2.0", ...body }), "application/json"),
+          })
+          .pipe(
+            Effect.flatMap((response) =>
+              Effect.map(response.text, (text) => ({
+                sessionId: response.headers["mcp-session-id"],
+                sse: response.headers["content-type"]?.startsWith("text/event-stream") === true,
+                messages: response.headers["content-type"]?.startsWith("text/event-stream")
+                  ? text
+                      .split("\n")
+                      .filter((line) => line.startsWith("data: "))
+                      .map((line) => JSON.parse(line.slice("data: ".length)) as unknown)
+                  : text === ""
+                    ? []
+                    : [JSON.parse(text) as unknown],
+              })),
+            ),
+          );
+
+      const { sessionId } = yield* post(
+        {
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "mcp-test", version: "1.0.0" },
+          },
+        },
+        {},
+      );
+      const session = { "mcp-protocol-version": "2025-06-18", "mcp-session-id": sessionId ?? "" };
+      yield* post({ method: "notifications/initialized" }, session);
+      const sessionless = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+      };
+      const protocols = [
+        { headers: session, meta: {} },
+        {
+          headers: {
+            "mcp-protocol-version": "2026-07-28",
+            "mcp-method": "tools/call",
+            "mcp-name": "text_probe",
+          },
+          meta: sessionless,
+        },
+      ];
+      for (const { headers, meta } of protocols) {
+        const call = (callMeta: object) =>
+          post(
+            {
+              id: 2,
+              method: "tools/call",
+              params: { name: "text_probe", arguments: {}, _meta: { ...meta, ...callMeta } },
+            },
+            headers,
+          );
+        const streamed = yield* call({ progressToken: "p1", "t3code/textStream": "messages" });
+        expect(streamed.sse).toBe(true);
+        expect(streamed.messages).toMatchObject([
+          {
+            method: "notifications/progress",
+            params: {
+              progressToken: "p1",
+              progress: 1,
+              _meta: { "t3code/textStream": { chunks: [chunk] } },
+            },
+          },
+          { id: 2, result: { structuredContent: { streamed: true } } },
+        ]);
+        // A progress token alone asks for no text.
+        for (const plain of [{ progressToken: "p2" }, { "t3code/textStream": "messages" }]) {
+          const result = yield* call(plain);
+          expect(result.sse).toBe(false);
+          expect(result.messages).toMatchObject([
+            { id: 2, result: { structuredContent: { streamed: false } } },
+          ]);
+        }
+      }
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -38,6 +38,7 @@ The first time an outside agent connects, approve its sign-in page (via your T3 
 Tools that act as a running T3 thread (`delegate_task`, `create_threads`, `request_secret`, `html_render`, `preview_*`, `device_*`, `t3_worktree_handoff`) only work for agents running **inside** T3 Code.
 
 - Use `t3_thread_launch` + `t3_thread_wait` / `t3_thread_read` to run and follow work.
+- **Stream a reply as it is written**: call `t3_thread_wait` with `_meta: { "progressToken": "<any>", "t3code/textStream": "messages" }` (or `"activity"` to include reasoning). While it waits, each `notifications/progress` on that call carries `_meta["t3code/textStream"].chunks`: `{ itemId, runId, type, offset, text, done? }`. Replace what you hold for `itemId` from `offset` on with `text`. If `offset` is past what you hold, read the item with `t3_thread_read` (`itemId`, `textOffset`). Every chunk arrives before the wait's result. Text arrives as **Response streaming** in Settings releases it: each finished paragraph by default, or each whole reply with **Wait for the full response**.
 - Pass `projectId` or `threadId` explicitly (or `allProjects: true` on `t3_thread_list`).
 - **MCP Events (`io.modelcontextprotocol/events`)**: Bots can poll, stream, or subscribe via HTTPS webhooks (up to 1-hour leases; latest 1,000 milestones buffered in memory) for turn, approval, guest, PR watch, and workflow events. For local webhook testing, set `T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS=localhost,127.0.0.1` on the server.
 

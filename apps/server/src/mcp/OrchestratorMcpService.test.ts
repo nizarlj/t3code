@@ -39,7 +39,10 @@ import {
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  type OrchestratorMcpThreadTextChunk,
   type ServerProvider,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -5009,5 +5012,171 @@ describe("OrchestratorMcpService thread stop", () => {
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
         }).pipe(Effect.provide(layerTest));
       }),
+  );
+});
+
+it.layer(layerMcpSupportBase)("OrchestratorMcpService thread text stream", (it) => {
+  const threadId = ThreadId.make("thread:mcp-text-stream");
+  const runId = RunId.make("run:mcp-text-stream");
+  const scope: McpInvocationScope = {
+    environmentId: EnvironmentId.make("environment:mcp-text-stream"),
+    requestNamespace: "client:mcp-text-stream",
+    thread: undefined,
+    client: { sessionId: "client-text-stream", label: "Chime", access: "read-only" },
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  };
+  const replyUpdated = (sequence: number, text: string, streaming = true) => {
+    const payload: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("turn-item:mcp-text-stream-reply"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: streaming ? "running" : "completed",
+      title: null,
+      startedAt: EPOCH,
+      completedAt: streaming ? null : EPOCH,
+      updatedAt: EPOCH,
+      type: "assistant_message",
+      messageId: MessageId.make("message:mcp-text-stream-reply"),
+      text,
+      streaming,
+    };
+    return {
+      sequence,
+      commandId: null,
+      event: {
+        id: EventId.make(`event:mcp-text-stream:${sequence}`),
+        type: "turn-item.updated",
+        threadId,
+        runId,
+        occurredAt: EPOCH,
+        payload,
+      },
+    } satisfies OrchestrationV2StoredEvent;
+  };
+  const wrapThreads =
+    (overrides: Partial<ThreadManagementService.ThreadManagementService["Service"]>) =>
+    (real: ThreadManagementService.ThreadManagementService["Service"]) =>
+      ThreadManagementService.ThreadManagementService.of({
+        ...real,
+        getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+        getProjectThreadRecords: () =>
+          Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
+        ...overrides,
+      });
+
+  it.effect("streams the thread's text and sends all of it before the result", () =>
+    Effect.gen(function* () {
+      const live = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+      const stored: Array<OrchestrationV2StoredEvent> = [];
+      const record = (event: OrchestrationV2StoredEvent) => stored.push(event);
+      const settle = yield* Deferred.make<void>();
+      const emitted = yield* Queue.unbounded<ReadonlyArray<OrchestratorMcpThreadTextChunk>>();
+      const chunks: Array<OrchestratorMcpThreadTextChunk> = [];
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const waiting = yield* service
+          .waitForThread(
+            scope,
+            { threadId },
+            {
+              view: "messages",
+              emit: (batch) =>
+                Effect.sync(() => chunks.push(...batch)).pipe(
+                  Effect.andThen(Queue.offer(emitted, batch)),
+                ),
+            },
+          )
+          .pipe(Effect.forkChild);
+
+        record(replyUpdated(1, "Hel"));
+        yield* Queue.offer(live, stored[0]!);
+        assert.deepInclude((yield* Queue.take(emitted))[0], { offset: 0, text: "Hel" });
+
+        // Recorded but not yet delivered live when the run ends: the wait still sends them first.
+        record(replyUpdated(2, "Hello, wor"));
+        record(replyUpdated(3, "Hello, world.", false));
+        yield* Deferred.succeed(settle, undefined);
+        const result = yield* Fiber.join(waiting);
+
+        assert.include(result, { threadId, timedOut: false });
+        assert.deepEqual(
+          chunks.map(({ offset, text, done }) => ({ offset, text, done })),
+          [
+            { offset: 0, text: "Hel", done: undefined },
+            { offset: 3, text: "lo, world.", done: true },
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            wrapThreads: wrapThreads({
+              getThreadEventSequence: () => Effect.sync(() => stored.at(-1)?.sequence ?? 0),
+              streamStoredEventsFrom: (input) =>
+                input?.throughSequence === undefined
+                  ? Stream.fromQueue(live)
+                  : Stream.fromIterable(
+                      stored.filter(
+                        ({ sequence }) =>
+                          sequence > (input.afterSequence ?? 0) &&
+                          sequence <= (input.throughSequence ?? 0),
+                      ),
+                    ),
+              waitForThread: () =>
+                Deferred.await(settle).pipe(Effect.as({ threadId, run: null, timedOut: false })),
+            }),
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("opens no stream unless asked, and closes the one it opened when cancelled", () =>
+    Effect.gen(function* () {
+      let subscriptions = 0;
+      let waits = 0;
+      const subscribed = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.waitForThread(scope, { threadId });
+        assert.equal(subscriptions, 0);
+
+        const waiting = yield* service
+          .waitForThread(scope, { threadId }, { view: "messages", emit: () => Effect.void })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(subscribed);
+        yield* Fiber.interrupt(waiting);
+        assert.isTrue(yield* Deferred.isDone(closed));
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            wrapThreads: wrapThreads({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () =>
+                Stream.fromEffect(
+                  Effect.sync(() => subscriptions++).pipe(
+                    Effect.andThen(Deferred.succeed(subscribed, undefined)),
+                  ),
+                ).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.never),
+                  Stream.ensuring(Deferred.succeed(closed, undefined)),
+                ),
+              waitForThread: (input) =>
+                waits++ === 0
+                  ? Effect.succeed({ threadId: input.threadId, run: null, timedOut: false })
+                  : Effect.never,
+            }),
+          }),
+        ),
+      );
+    }),
   );
 });

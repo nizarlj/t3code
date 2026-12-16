@@ -93,8 +93,10 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -142,6 +144,7 @@ import {
   threadLinkFor,
 } from "./McpInvocationContext.ts";
 import * as SpawnGroup from "./spawnGroup.ts";
+import { makeThreadTextChunker, type ThreadTextStream } from "./threadTextStream.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import {
@@ -189,6 +192,8 @@ const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 // Claude Code saves MCP results over ~25k tokens to a file instead of showing them. Bytes, not
 // chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
 const THREAD_READ_RESULT_MAX_BYTES = 30_000;
+// Adapters already batch text every 50 ms; this caps notifications when several items stream.
+const THREAD_TEXT_STREAM_INTERVAL = Duration.millis(50);
 
 function promptTitle(prompt: string): string {
   const line = prompt.split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() ?? "";
@@ -266,9 +271,11 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
+  /** With `text`, the thread's text streams to it while waiting; all of it before the result. */
   readonly waitForThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadWaitInput,
+    text?: ThreadTextStream,
   ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
   readonly interruptThread: (
     scope: McpInvocationScope,
@@ -2556,6 +2563,77 @@ const make = Effect.gen(function* () {
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
   );
 
+  /**
+   * Runs `wait` while the thread's streaming text goes to `text`, at most one batch per
+   * THREAD_TEXT_STREAM_INTERVAL. Text the thread recorded before `wait` ended is sent before it returns.
+   */
+  const streamingThreadText = Effect.fn("OrchestratorMcpService.streamingThreadText")(function* <A>(
+    threadId: ThreadId,
+    text: ThreadTextStream,
+    wait: Effect.Effect<A, OrchestratorMcpFailure>,
+  ) {
+    const streamError = (error: unknown) =>
+      failure("orchestration_error", `Unable to stream thread ${threadId}: ${errorMessage(error)}`);
+    const afterSequence = yield* threadManagement
+      .getThreadEventSequence(threadId)
+      .pipe(Effect.mapError(streamError));
+    const chunker = makeThreadTextChunker(text.view);
+    const wake = yield* Queue.dropping<void>(1);
+    let observedThrough = afterSequence;
+    const itemEvents = (from: number, throughSequence?: number) =>
+      threadManagement
+        .streamStoredEventsFrom({
+          threadId,
+          afterSequence: from,
+          eventType: "turn-item.updated",
+          ...(throughSequence === undefined ? {} : { throughSequence }),
+        })
+        .pipe(
+          Stream.runForEach(({ sequence, event }) =>
+            Effect.sync(() => {
+              observedThrough = sequence;
+              if (event.type === "turn-item.updated" && chunker.observe(event.payload)) {
+                Queue.offerUnsafe(wake, undefined);
+              }
+            }),
+          ),
+        );
+    // Taking and sending are one step, so stopping the sender never loses a taken chunk.
+    const flush = Effect.uninterruptible(
+      Effect.suspend(() => {
+        const chunks = chunker.take();
+        return chunks.length === 0 ? Effect.void : text.emit(chunks);
+      }),
+    );
+    // A failed live stream only delays text: the catch-up below reads what it missed.
+    const live = yield* itemEvents(afterSequence).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("orchestrator-mcp.thread-text-stream-failed", { threadId, error }),
+      ),
+      Effect.forkScoped,
+    );
+    const sender = yield* Queue.take(wake).pipe(
+      Effect.andThen(flush),
+      Effect.andThen(Effect.sleep(THREAD_TEXT_STREAM_INTERVAL)),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+    const result = yield* wait;
+    yield* Effect.gen(function* () {
+      const through = yield* threadManagement.getThreadEventSequence(threadId);
+      yield* Fiber.interrupt(live);
+      yield* Fiber.interrupt(sender);
+      if (through > observedThrough) yield* itemEvents(observedThrough, through);
+      yield* flush;
+    }).pipe(
+      // The result stands without its last text; a read returns that text.
+      Effect.catch((error) =>
+        Effect.logWarning("orchestrator-mcp.thread-text-catch-up-failed", { threadId, error }),
+      ),
+    );
+    return result;
+  }, Effect.scoped);
+
   const refExists = (cwd: string, revision: string) =>
     gitDriver.resolveCommit({ cwd, revision }).pipe(
       Effect.as(true),
@@ -4209,72 +4287,79 @@ const make = Effect.gen(function* () {
         ...(result.read === undefined ? {} : { read: result.read }),
       } satisfies OrchestratorMcpThreadSendResult;
     }),
-    waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
-      // Older linked peers send 50 s wait slices and treat invalid_request as terminal.
-      const timeoutMs =
-        scope.client?.linked === true
-          ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS))
-          : yield* validateThreadWaitTimeoutMs(input.timeoutMs);
-      const result = yield* threadManagement
-        .waitForThread({
-          projectId: target.thread.projectId,
+    waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(
+      function* (scope, input, text) {
+        const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
+        // Older linked peers send 50 s wait slices and treat invalid_request as terminal.
+        const timeoutMs =
+          scope.client?.linked === true
+            ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS))
+            : yield* validateThreadWaitTimeoutMs(input.timeoutMs);
+        const wait = threadManagement
+          .waitForThread({
+            projectId: target.thread.projectId,
+            threadId: input.threadId,
+            ...(input.runId === undefined ? {} : { runId: input.runId }),
+            ...(scope.questionCursor !== undefined ? { questionCursor: scope.questionCursor } : {}),
+            timeoutMs,
+            ...(input.untilDelegatedWorkSettled === true
+              ? { untilDelegatedWorkSettled: true }
+              : {}),
+            ...(input.untilOutput === true ? { untilOutput: true } : {}),
+          })
+          .pipe(Effect.mapError(threadManagementFailure));
+        const result = yield* text === undefined
+          ? wait
+          : streamingThreadText(input.threadId, text, wait);
+        const status = result.run === null ? "idle" : runOutcome(result.run);
+        // A task's first run carries no task id; the child's untagged runs continue that task
+        // until it has a result.
+        const taskId =
+          result.run?.delegatedTaskId ??
+          (target.thread.forkedFrom?.type === "node" ? target.thread.forkedFrom.nodeId : undefined);
+        const ownedTask =
+          result.timedOut &&
+          status !== "waiting" &&
+          parent !== undefined &&
+          taskId !== undefined &&
+          (yield* loadTasks(parent.thread.id, [taskId])).some(
+            (task) =>
+              task.id === taskId &&
+              task.origin === "app_owned" &&
+              task.threadId === parent.thread.id &&
+              task.childThreadId === input.threadId &&
+              task.completionDelivery?.state !== "disposed" &&
+              (result.run?.delegatedTaskId !== undefined || task.result === null),
+          );
+        // A child waiting on a question or approval needs an answer, not a wake.
+        const childRequests = ownedTask
+          ? (yield* threadManagement
+              .getThreadRecords(input.threadId, ["runtimeRequests"])
+              .pipe(Effect.mapError(threadManagementFailure))).runtimeRequests
+          : [];
+        const wakesCaller =
+          ownedTask &&
+          !childRequests.some(
+            (request) => request.status === "pending" && request.responseCapability.type === "live",
+          );
+        return {
           threadId: input.threadId,
-          ...(input.runId === undefined ? {} : { runId: input.runId }),
-          ...(scope.questionCursor !== undefined ? { questionCursor: scope.questionCursor } : {}),
-          timeoutMs,
-          ...(input.untilDelegatedWorkSettled === true ? { untilDelegatedWorkSettled: true } : {}),
-          ...(input.untilOutput === true ? { untilOutput: true } : {}),
-        })
-        .pipe(Effect.mapError(threadManagementFailure));
-      const status = result.run === null ? "idle" : runOutcome(result.run);
-      // A task's first run carries no task id; the child's untagged runs continue that task
-      // until it has a result.
-      const taskId =
-        result.run?.delegatedTaskId ??
-        (target.thread.forkedFrom?.type === "node" ? target.thread.forkedFrom.nodeId : undefined);
-      const ownedTask =
-        result.timedOut &&
-        status !== "waiting" &&
-        parent !== undefined &&
-        taskId !== undefined &&
-        (yield* loadTasks(parent.thread.id, [taskId])).some(
-          (task) =>
-            task.id === taskId &&
-            task.origin === "app_owned" &&
-            task.threadId === parent.thread.id &&
-            task.childThreadId === input.threadId &&
-            task.completionDelivery?.state !== "disposed" &&
-            (result.run?.delegatedTaskId !== undefined || task.result === null),
-        );
-      // A child waiting on a question or approval needs an answer, not a wake.
-      const childRequests = ownedTask
-        ? (yield* threadManagement
-            .getThreadRecords(input.threadId, ["runtimeRequests"])
-            .pipe(Effect.mapError(threadManagementFailure))).runtimeRequests
-        : [];
-      const wakesCaller =
-        ownedTask &&
-        !childRequests.some(
-          (request) => request.status === "pending" && request.responseCapability.type === "live",
-        );
-      return {
-        threadId: input.threadId,
-        runId: result.run?.id ?? null,
-        status,
-        ...(result.pendingQuestionRequestIds === undefined
-          ? {}
-          : { pendingQuestionRequestIds: result.pendingQuestionRequestIds }),
-        timedOut: result.timedOut,
-        ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
-        ...(result.resultRun === undefined
-          ? {}
-          : {
-              resultRun: { runId: result.resultRun.id, status: runOutcome(result.resultRun) },
-            }),
-        ...(result.run?.output === undefined ? {} : { output: result.run.output.value }),
-      } satisfies OrchestratorMcpThreadWaitResult;
-    }),
+          runId: result.run?.id ?? null,
+          status,
+          ...(result.pendingQuestionRequestIds === undefined
+            ? {}
+            : { pendingQuestionRequestIds: result.pendingQuestionRequestIds }),
+          timedOut: result.timedOut,
+          ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
+          ...(result.resultRun === undefined
+            ? {}
+            : {
+                resultRun: { runId: result.resultRun.id, status: runOutcome(result.resultRun) },
+              }),
+          ...(result.run?.output === undefined ? {} : { output: result.run.output.value }),
+        } satisfies OrchestratorMcpThreadWaitResult;
+      },
+    ),
     interruptThread: Effect.fn("OrchestratorMcpService.interruptThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
